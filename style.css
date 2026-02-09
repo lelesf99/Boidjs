@@ -9,6 +9,12 @@ canvas{
 	position: absolute;
 	z-index: -10;
 }
+#frameTime {
+	position: absolute;
+	top: 1rem;
+	right: 1rem;
+	color: white;
+}
 .menu{
 	position: absolute;
 	z-index: 10;

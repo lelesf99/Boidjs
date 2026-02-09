@@ -27,9 +27,9 @@ class Boid {
 			this.localMates = qtree.query(range);
 		}
 
-		let red = map(this.senseRadius, 100, 0, 0, 255);
-		let green = map(this.senseRadius, 60, 0, 100, 0);
-		let blue = map(this.senseRadius, 60, 0, 255, 50);
+		let red = map(this.senseRadius, 1, 20, 255, 0);
+		let green = map(this.senseRadius, 1, 20, 0, 100);
+		let blue = map(this.senseRadius, 1, 20, 0, 255);
 		this.color = 'rgb( ' + red + ', ' + green + ', ' + blue + ')'
 
 		this.localMates.filter((otherBoid) => {
@@ -167,7 +167,6 @@ class Boid {
 		this.acc.mult(0);
 	}
 	draw(shape) {
-		this.update();
 		if (shape) {
 			if (this.hl) {
 				drawCircle(this.pos, this.senseRadius / 2, '#00000022');
@@ -180,7 +179,7 @@ class Boid {
 			if (this.hl) {
 				drawLine(this.prePos, this.pos, 2, '#FFFFFF');
 			} else {
-				drawLine(this.prePos, this.pos, 1, this.color);
+				drawLine(this.prePos, this.pos, .1, this.color);
 			}
 		}
 	}
