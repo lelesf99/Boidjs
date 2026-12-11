@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const JSRef = require('../web/jsref.js');
 const JSGrid = require('../web/jsgrid.js');
+const JSQuad = require('../web/jsquad.js');
 const W = +(process.argv[2] || 1920), H = +(process.argv[3] || 1080);
 const { instance } = await WebAssembly.instantiate(readFileSync(new URL('../web/boids.wasm', import.meta.url)));
 const X = instance.exports;
@@ -17,6 +18,7 @@ function timeIt(step, warm = 30, frames = 60) {
 }
 const engines = {
   js: n => { const s = new JSRef(n, W, H); return () => s.step(); },
+  jsquad: n => { const s = new JSQuad(n, W, H); return () => s.step(); },
   jsgrid: n => { const s = new JSGrid(n, W, H); return () => s.step(); },
   wasm: n => { const s = X.sim_new(n, W, H, 12345); return () => X.sim_step(s); },
 };
@@ -28,11 +30,11 @@ function maxN(make, budget) {
   return lo;
 }
 console.log(`canvas ${W}x${H}, median ms per sim step`);
-console.log('N\tjs-orig\tjs-grid\twasm');
+console.log('N\t' + Object.keys(engines).join('\t'));
 for (const n of [1000, 5000, 10000, 20000, 50000]) {
   const t = Object.values(engines).map(m => timeIt(m(n)).toFixed(2));
   console.log(`${n}\t${t.join('\t')}`);
 }
-for (const budget of [16.6, 8]) {
+for (const budget of [16.6]) {
   console.log(`max N with sim <= ${budget} ms: ` + Object.entries(engines).map(([k, m]) => `${k}=${maxN(m, budget)}`).join(' '));
 }

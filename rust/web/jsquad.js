@@ -12,7 +12,7 @@
 var JSQuad = (function () {
   const G = typeof JSGrid !== 'undefined' ? JSGrid : require('./jsgrid.js');
   const MAX_DEPTH = 16;
-  function Q(n, w, h) { this.cap = 16; G.call(this, n, w, h); }
+  function Q(n, w, h) { this.leafCap = 16; G.call(this, n, w, h); }
   Q.prototype = Object.create(G.prototype);
   Q.prototype.constructor = Q;
 
@@ -42,7 +42,7 @@ var JSQuad = (function () {
     const box = this.box;
     box[4*node] = x0; box[4*node+1] = y0; box[4*node+2] = x1; box[4*node+3] = y1;
     this.lo[node] = lo; this.hi[node] = hi;
-    if (hi - lo <= this.cap || depth >= MAX_DEPTH) { this.child[node] = -1; return; }
+    if (hi - lo <= this.leafCap || depth >= MAX_DEPTH) { this.child[node] = -1; return; }
     const mx = (x0 + x1) / 2, my = (y0 + y1) / 2, idx = this.idx, tmp = this.tmp, pos = this.pos;
     // counting pass + scatter into 4 buckets: q = (x>=mx) + 2*(y>=my)
     let c0 = 0, c1 = 0, c2 = 0;
