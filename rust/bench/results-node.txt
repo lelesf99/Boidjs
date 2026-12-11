@@ -1,0 +1,8 @@
+canvas 1920x1080, median ms per sim step
+N	js	jsquad	jsgrid	wasm
+1000	1.83	0.74	0.50	0.22
+5000	13.42	4.61	3.45	1.07
+10000	41.26	9.35	5.78	2.14
+20000	72.02	19.50	11.69	4.45
+50000	323.66	50.80	32.09	11.85
+max N with sim <= 16.6 ms: js=5250 jsquad=17000 jsgrid=27000 wasm=66000
