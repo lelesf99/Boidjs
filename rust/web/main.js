@@ -41,14 +41,26 @@
       return [this.p.subarray(0, 2 * n), this.v.subarray(0, 2 * n), this.r.subarray(0, n)];
     }
   }
+  let gpuDevice = null;
+  class GPUWrap {
+    constructor(n) { this.sim = new GPUSim(gpuDevice, n, W, H); this.gpu = true; }
+    get n() { return this.sim.n; }
+    step() { this.sim.step(); }
+    resize(w, h) { this.sim.resize(w, h); }
+    setCount(n) { this.sim.setCount(n); }
+    setParams(a, b, c, d) { this.sim.setParams(a, b, c, d); }
+    dispose() { for (const k of ['a0', 'a1', 'b0', 'b1', 'cellOf', 'counts', 'start', 'ubuf']) this.sim[k].destroy(); }
+  }
   const makeEngine = (kind, n) =>
-    kind === 'wasm' ? new WasmSim(n) : new JSWrap(kind === 'jsgrid' ? JSGrid : JSRef, n);
+    kind === 'wasm' ? new WasmSim(n) : kind === 'gpu' ? new GPUWrap(n)
+      : new JSWrap({ jsgrid: JSGrid, jsquad: JSQuad, jsorig: JSRef }[kind], n);
+  const swapEngine = (k, n) => { if (sim && sim.dispose) sim.dispose(); kind = k; sim = makeEngine(k, n); applyParams(); };
 
   // ---------- Renderer: WebGPU, Canvas2D fallback ----------
-  let draw, resizeRenderer;
+  let draw, drawGPU, resizeRenderer, kind, sim;
   const adapter = navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null);
   if (adapter) {
-    const device = await adapter.requestDevice();
+    const device = gpuDevice = await adapter.requestDevice();
     device.addEventListener('uncapturederror', e => console.error('WebGPU:', e.error.message));
     const ctx = canvas.getContext('webgpu');
     const format = navigator.gpu.getPreferredCanvasFormat();
@@ -70,8 +82,10 @@
         return o;
       }
       @fragment fn fs(i: O) -> @location(0) vec4f { return vec4f(i.c, 1.0); }` });
+    const ubgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } }] });
+    const rlayout = device.createPipelineLayout({ bindGroupLayouts: [ubgl] });
     const pipeline = device.createRenderPipeline({
-      layout: 'auto',
+      layout: rlayout,
       vertex: { module, entryPoint: 'vs', buffers: [
         { arrayStride: 8, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
         { arrayStride: 8, stepMode: 'instance', attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x2' }] },
@@ -80,22 +94,34 @@
       fragment: { module, entryPoint: 'fs', targets: [{ format }] },
       primitive: { topology: 'triangle-list' },
     });
+    // Variant for the GPU engine: reads the compute buffers directly (vec4 pos.xy vel.xy | vec4 wander.xy radius -).
+    const pipelineGPU = device.createRenderPipeline({
+      layout: rlayout,
+      vertex: { module, entryPoint: 'vs', buffers: [
+        { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }, { shaderLocation: 1, offset: 8, format: 'float32x2' }] },
+        { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 8, format: 'float32' }] },
+      ] },
+      fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+    });
     const ubuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const bind = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+    const bind = device.createBindGroup({ layout: ubgl, entries: [{ binding: 0, resource: { buffer: ubuf } }] });
     let cap = 0, bp, bv, br;
     const mk = bytes => device.createBuffer({ size: bytes, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     resizeRenderer = () => { canvas.width = W * devicePixelRatio; canvas.height = H * devicePixelRatio; };
-    draw = (p, v, r, n) => {
-      if (n > cap) { cap = Math.max(n, cap * 2, 1024); [bp, bv, br].forEach(b => b && b.destroy()); bp = mk(cap * 8); bv = mk(cap * 8); br = mk(cap * 4); }
+    const render = (n, setup) => {
       device.queue.writeBuffer(ubuf, 0, new Float32Array([W, H, n > 20000 ? 3 : 5, 0]));
-      if (n) { device.queue.writeBuffer(bp, 0, p); device.queue.writeBuffer(bv, 0, v); device.queue.writeBuffer(br, 0, r); }
       const enc = device.createCommandEncoder();
       const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.04, g: 0.04, b: 0.06, a: 1 } }] });
-      pass.setPipeline(pipeline); pass.setBindGroup(0, bind);
-      pass.setVertexBuffer(0, bp); pass.setVertexBuffer(1, bv); pass.setVertexBuffer(2, br);
-      pass.draw(3, n);
+      if (n) { setup(pass); pass.setBindGroup(0, bind); pass.draw(3, n); }
       pass.end();
       device.queue.submit([enc.finish()]);
+    };
+    drawGPU = s => render(s.n, pass => { pass.setPipeline(pipelineGPU); pass.setVertexBuffer(0, s.sim.a0); pass.setVertexBuffer(1, s.sim.a1); });
+    draw = (p, v, r, n) => {
+      if (n > cap) { cap = Math.max(n, cap * 2, 1024); [bp, bv, br].forEach(b => b && b.destroy()); bp = mk(cap * 8); bv = mk(cap * 8); br = mk(cap * 4); }
+      if (n) { device.queue.writeBuffer(bp, 0, p); device.queue.writeBuffer(bv, 0, v); device.queue.writeBuffer(br, 0, r); }
+      render(n, pass => { pass.setPipeline(pipeline); pass.setVertexBuffer(0, bp); pass.setVertexBuffer(1, bv); pass.setVertexBuffer(2, br); });
     };
     $('note').textContent = 'Render: WebGPU (instanced, 1 draw call).';
   } else {
@@ -110,11 +136,12 @@
   resizeRenderer();
 
   // ---------- App state ----------
-  let kind = 'wasm', sim = makeEngine(kind, 10000);
+  if (!gpuDevice) document.querySelector('option[value=gpu]').remove();
   const applyParams = () => sim.setParams($('sep').value / 50, $('ali').value / 50, $('coh').value / 50, +$('vis').value);
-  applyParams();
+  swapEngine(gpuDevice ? 'gpu' : 'wasm', gpuDevice ? 50000 : 10000);
+  $('engine').value = kind;
   ['sep', 'ali', 'coh', 'vis'].forEach(id => $(id).addEventListener('input', applyParams));
-  $('engine').onchange = e => { const n = sim.n; kind = e.target.value; sim = makeEngine(kind, n); applyParams(); };
+  $('engine').onchange = e => swapEngine(e.target.value, sim.n);
   document.querySelectorAll('[data-n]').forEach(b => b.onclick = () => {
     const k = +b.dataset.n, n = sim.n;
     sim.setCount(Math.max(0, Math.round(Math.abs(k) < 10 ? n * k : n + k))); applyParams();
@@ -124,13 +151,15 @@
   // ---------- Loop + stats ----------
   let last = performance.now(), acc = { sim: 0, up: 0, dt: 0, k: 0 }, shown = { sim: 0, up: 0, dt: 0 };
   let onFrame = null; // bench hook
+  let paused = false;
   function frame(now) {
+    if (paused) { requestAnimationFrame(frame); return; }
     const dt = now - last; last = now;
     const t0 = performance.now();
     sim.step();
     const t1 = performance.now();
-    const [p, v, r] = sim.views();
-    draw(p, v, r, sim.n);
+    if (sim.gpu) drawGPU(sim);
+    else { const [p, v, r] = sim.views(); draw(p, v, r, sim.n); }
     const t2 = performance.now();
     acc.sim += t1 - t0; acc.up += t2 - t1; acc.dt += dt; acc.k++;
     if (acc.k === 30) {
@@ -174,11 +203,43 @@
   }
   $('benchBtn').onclick = async () => { results[kind] = await benchOnce(); showResults(); };
   $('benchAll').onclick = async () => {
-    for (const k of ['jsorig', 'jsgrid', 'wasm']) {
-      $('engine').value = k; kind = k; sim = makeEngine(k, 1000); applyParams();
+    for (const k of engines()) {
+      $('engine').value = k; swapEngine(k, 1000);
       results[k] = await benchOnce();
     }
     showResults();
   };
-  window.__bench = { results, benchOnce, get sim() { return sim; } };
+  const engines = () => [...$('engine').options].map(o => o.value).reverse();
+
+  // ---------- Sim-only bench: largest N whose step fits 16.6 ms (no rendering, works in a background tab) ----------
+  // CPU engines: wall time of step(). GPU engine: 10 steps, then wait for the GPU to finish (onSubmittedWorkDone).
+  async function stepMs(s) {
+    const gpu = s.gpu, t = [];
+    for (let i = 0; i < 15; i++) s.step();
+    if (gpu) await gpuDevice.queue.onSubmittedWorkDone(); else await new Promise(r => setTimeout(r));
+    for (let k = 0; k < 5; k++) {
+      const a = performance.now();
+      if (gpu) { for (let i = 0; i < 10; i++) s.step(); await gpuDevice.queue.onSubmittedWorkDone(); t.push((performance.now() - a) / 10); }
+      else { for (let i = 0; i < 4; i++) s.step(); t.push((performance.now() - a) / 4); }
+    }
+    t.sort((a, b) => a - b);
+    return t[2];
+  }
+  async function maxN(k, budget) {
+    let lo = 500, hi = 500;
+    const fits = async n => { swapEngine(k, n); const ms = await stepMs(sim); $('bench').textContent = `${k}: N=${n} -> ${ms.toFixed(2)} ms`; return ms <= budget; };
+    while (await fits(hi)) { lo = hi; hi *= 2; if (hi > 4e6) break; }
+    while (hi - lo > lo * 0.05) { const m = Math.round((lo + hi) / 2); if (await fits(m)) lo = m; else hi = m; }
+    return lo;
+  }
+  const simResults = {};
+  $('benchSim').onclick = async () => {
+    paused = true;
+    for (const k of engines()) simResults[k] = await maxN(k, 16.6);
+    paused = false;
+    $('engine').value = kind;
+    $('bench').textContent = `Máx. boids com sim <= 16,6 ms (${W}x${H}):\n` +
+      Object.entries(simResults).map(([k, v]) => `${k.padEnd(7)} ${v.toLocaleString('pt-BR')}`).join('\n');
+  };
+  window.__bench = { results, simResults, benchOnce, get sim() { return sim; } };
 })();

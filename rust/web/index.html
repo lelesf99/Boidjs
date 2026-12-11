@@ -26,8 +26,10 @@
   <h1>Boids: Rust + Wasm + WebGPU</h1>
   <label>Engine
     <select id="engine">
+      <option value="gpu">WebGPU compute (grid na GPU)</option>
       <option value="wasm">Rust/Wasm (grid, SoA)</option>
       <option value="jsgrid">JS (mesmo algoritmo)</option>
+      <option value="jsquad">JS quadtree otimizado</option>
       <option value="jsorig">JS original (quadtree)</option>
     </select>
   </label>
@@ -39,12 +41,15 @@
   <label>Cohesion <input id="coh" type="range" min="20" max="80" value="50"></label>
   <label>Vision <input id="vis" type="range" min="2" max="54" value="10"></label>
   <div class="row"><button id="benchBtn">Auto-bench (60 fps)</button><button id="benchAll">Bench todos</button></div>
+  <div class="row"><button id="benchSim">Bench só simulação (todos)</button></div>
   <div id="stats"></div>
   <div id="bench"></div>
   <div id="note"></div>
 </div>
 <script src="jsref.js"></script>
 <script src="jsgrid.js"></script>
+<script src="jsquad.js"></script>
+<script src="gpusim.js"></script>
 <script src="main.js"></script>
 </body>
 </html>

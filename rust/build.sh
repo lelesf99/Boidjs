@@ -11,7 +11,7 @@ import base64, re
 w = 'web/'
 html = open(w + 'index.html').read()
 b64 = base64.b64encode(open(w + 'boids.wasm', 'rb').read()).decode()
-for f in ['jsref.js', 'jsgrid.js', 'main.js']:
+for f in ['jsref.js', 'jsgrid.js', 'jsquad.js', 'gpusim.js', 'main.js']:
     src = open(w + f).read()
     if f == 'main.js':
         src = f'window.BOIDS_WASM_B64 = "{b64}";\n' + src

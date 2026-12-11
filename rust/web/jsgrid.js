@@ -27,22 +27,42 @@ var JSGrid = (function () {
     let t = this.pos; this.pos = this.npos; this.npos = t; t = this.vel; this.vel = this.nvel; this.nvel = t;
     t = this.wan; this.wan = this.nwan; this.nwan = t; t = this.rad; this.rad = this.nrad; this.nrad = t;
   };
-  S.prototype.step = function () {
-    const n = this.n, cols = this.cols, rows = this.rows, cs = this.cellStart, cur = this.cursor;
-    let pos = this.pos, vel = this.vel;
-    const cx = x => Math.min(cols - 1, Math.max(0, ((x + SLACK) / CELL) | 0));
-    const cy = y => Math.min(rows - 1, Math.max(0, ((y + SLACK) / CELL) | 0));
+  // Spatial structure: uniform grid via counting sort. Reorders the SoA arrays by cell.
+  S.prototype.build = function () {
+    const n = this.n, cols = this.cols, rows = this.rows, cs = this.cellStart, cur = this.cursor, pos = this.pos, vel = this.vel;
     cs.fill(0);
-    for (let i = 0; i < n; i++) { const c = cy(pos[2*i+1]) * cols + cx(pos[2*i]); this.cellOf[i] = c; cs[c + 1]++; }
+    for (let i = 0; i < n; i++) { const c = this.cy(pos[2*i+1]) * cols + this.cx(pos[2*i]); this.cellOf[i] = c; cs[c + 1]++; }
     for (let c = 0; c < cols * rows; c++) cs[c + 1] += cs[c];
     cur.set(cs);
-    for (let i = 0; i < n; i++) {
-      const d = cur[this.cellOf[i]]++;
-      this.npos[2*d] = pos[2*i]; this.npos[2*d+1] = pos[2*i+1]; this.nvel[2*d] = vel[2*i]; this.nvel[2*d+1] = vel[2*i+1];
-      this.nwan[2*d] = this.wan[2*i]; this.nwan[2*d+1] = this.wan[2*i+1]; this.nrad[d] = this.rad[i];
-    }
+    for (let i = 0; i < n; i++) this.move(i, cur[this.cellOf[i]]++);
     this.swap();
-    pos = this.pos; vel = this.vel;
+  };
+  S.prototype.cx = function (x) { return Math.min(this.cols - 1, Math.max(0, ((x + SLACK) / CELL) | 0)); };
+  S.prototype.cy = function (y) { return Math.min(this.rows - 1, Math.max(0, ((y + SLACK) / CELL) | 0)); };
+  // copy boid i of current arrays into slot d of the next arrays
+  S.prototype.move = function (i, d) {
+    this.npos[2*d] = this.pos[2*i]; this.npos[2*d+1] = this.pos[2*i+1]; this.nvel[2*d] = this.vel[2*i]; this.nvel[2*d+1] = this.vel[2*i+1];
+    this.nwan[2*d] = this.wan[2*i]; this.nwan[2*d+1] = this.wan[2*i+1]; this.nrad[d] = this.rad[i];
+  };
+  // Accumulate neighbours within r of (px,py) into this.q = [cnt, svx, svy, spx, spy, ssx, ssy].
+  S.prototype.accum = function (j, px, py, r2) {
+    const pos = this.pos, qx = pos[2*j], qy = pos[2*j+1], dx = px - qx, dy = py - qy, dd = dx * dx + dy * dy;
+    if (dd <= r2) {
+      const q = this.q, dl = dd === 0 ? 0.01 : Math.sqrt(dd);
+      q[0]++; q[1] += this.vel[2*j]; q[2] += this.vel[2*j+1]; q[3] += qx; q[4] += qy; q[5] += dx / dl; q[6] += dy / dl;
+    }
+  };
+  S.prototype.query = function (px, py, r) {
+    const cs = this.cellStart, cols = this.cols, r2 = r * r;
+    const x0 = this.cx(px - r), x1 = this.cx(px + r), y0 = this.cy(py - r), y1 = this.cy(py + r);
+    for (let c = y0; c <= y1; c++) {
+      const b = cs[c * cols + x1 + 1];
+      for (let j = cs[c * cols + x0]; j < b; j++) this.accum(j, px, py, r2);
+    }
+  };
+  S.prototype.step = function () {
+    this.build();
+    const n = this.n, pos = this.pos, vel = this.vel, q = this.q || (this.q = new Float64Array(7));
     const wan = this.wan, rad = this.rad, npos = this.npos, nvel = this.nvel, nwan = this.nwan, nrad = this.nrad;
     const W = this.w, H = this.h, desired = this.desired, ali = Math.max(this.ali, 0.4), coh = this.coh, sep = this.sep;
     let ax = 0, ay = 0;
@@ -53,19 +73,10 @@ var JSGrid = (function () {
       ax += tx; ay += ty;
     }
     for (let i = 0; i < n; i++) {
-      let px = pos[2*i], py = pos[2*i+1]; const vx = vel[2*i], vy = vel[2*i+1], r = rad[i], r2 = r * r;
-      let cnt = 0, svx = 0, svy = 0, spx = 0, spy = 0, ssx = 0, ssy = 0;
-      const x0 = cx(px - r), x1 = cx(px + r), y0 = cy(py - r), y1 = cy(py + r);
-      for (let c = y0; c <= y1; c++) {
-        const b = cs[c * cols + x1 + 1];
-        for (let j = cs[c * cols + x0]; j < b; j++) {
-          const qx = pos[2*j], qy = pos[2*j+1], dx = px - qx, dy = py - qy, dd = dx * dx + dy * dy;
-          if (dd <= r2) {
-            cnt++; svx += vel[2*j]; svy += vel[2*j+1]; spx += qx; spy += qy;
-            const dl = dd === 0 ? 0.01 : Math.sqrt(dd); ssx += dx / dl; ssy += dy / dl;
-          }
-        }
-      }
+      let px = pos[2*i], py = pos[2*i+1]; const vx = vel[2*i], vy = vel[2*i+1], r = rad[i];
+      q.fill(0);
+      this.query(px, py, r);
+      const cnt = q[0], svx = q[1], svy = q[2], spx = q[3], spy = q[4], ssx = q[5], ssy = q[6];
       const nr = cnt >= desired && r > 3 ? r - 2 : r + 1;
       ax = 0; ay = 0;
       if (cnt > 0) {
@@ -89,6 +100,7 @@ var JSGrid = (function () {
     this.swap();
   };
   S.prototype.export = function (p, v, r) { p.set(this.pos.subarray(0, 2 * this.n)); v.set(this.vel.subarray(0, 2 * this.n)); r.set(this.rad.subarray(0, this.n)); };
+  S.SLACK = SLACK;
   return S;
 })();
 if (typeof module !== 'undefined') module.exports = JSGrid;

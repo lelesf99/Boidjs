@@ -26,8 +26,10 @@
   <h1>Boids: Rust + Wasm + WebGPU</h1>
   <label>Engine
     <select id="engine">
+      <option value="gpu">WebGPU compute (grid na GPU)</option>
       <option value="wasm">Rust/Wasm (grid, SoA)</option>
       <option value="jsgrid">JS (mesmo algoritmo)</option>
+      <option value="jsquad">JS quadtree otimizado</option>
       <option value="jsorig">JS original (quadtree)</option>
     </select>
   </label>
@@ -39,6 +41,7 @@
   <label>Cohesion <input id="coh" type="range" min="20" max="80" value="50"></label>
   <label>Vision <input id="vis" type="range" min="2" max="54" value="10"></label>
   <div class="row"><button id="benchBtn">Auto-bench (60 fps)</button><button id="benchAll">Bench todos</button></div>
+  <div class="row"><button id="benchSim">Bench só simulação (todos)</button></div>
   <div id="stats"></div>
   <div id="bench"></div>
   <div id="note"></div>
@@ -584,22 +587,42 @@ var JSGrid = (function () {
     let t = this.pos; this.pos = this.npos; this.npos = t; t = this.vel; this.vel = this.nvel; this.nvel = t;
     t = this.wan; this.wan = this.nwan; this.nwan = t; t = this.rad; this.rad = this.nrad; this.nrad = t;
   };
-  S.prototype.step = function () {
-    const n = this.n, cols = this.cols, rows = this.rows, cs = this.cellStart, cur = this.cursor;
-    let pos = this.pos, vel = this.vel;
-    const cx = x => Math.min(cols - 1, Math.max(0, ((x + SLACK) / CELL) | 0));
-    const cy = y => Math.min(rows - 1, Math.max(0, ((y + SLACK) / CELL) | 0));
+  // Spatial structure: uniform grid via counting sort. Reorders the SoA arrays by cell.
+  S.prototype.build = function () {
+    const n = this.n, cols = this.cols, rows = this.rows, cs = this.cellStart, cur = this.cursor, pos = this.pos, vel = this.vel;
     cs.fill(0);
-    for (let i = 0; i < n; i++) { const c = cy(pos[2*i+1]) * cols + cx(pos[2*i]); this.cellOf[i] = c; cs[c + 1]++; }
+    for (let i = 0; i < n; i++) { const c = this.cy(pos[2*i+1]) * cols + this.cx(pos[2*i]); this.cellOf[i] = c; cs[c + 1]++; }
     for (let c = 0; c < cols * rows; c++) cs[c + 1] += cs[c];
     cur.set(cs);
-    for (let i = 0; i < n; i++) {
-      const d = cur[this.cellOf[i]]++;
-      this.npos[2*d] = pos[2*i]; this.npos[2*d+1] = pos[2*i+1]; this.nvel[2*d] = vel[2*i]; this.nvel[2*d+1] = vel[2*i+1];
-      this.nwan[2*d] = this.wan[2*i]; this.nwan[2*d+1] = this.wan[2*i+1]; this.nrad[d] = this.rad[i];
-    }
+    for (let i = 0; i < n; i++) this.move(i, cur[this.cellOf[i]]++);
     this.swap();
-    pos = this.pos; vel = this.vel;
+  };
+  S.prototype.cx = function (x) { return Math.min(this.cols - 1, Math.max(0, ((x + SLACK) / CELL) | 0)); };
+  S.prototype.cy = function (y) { return Math.min(this.rows - 1, Math.max(0, ((y + SLACK) / CELL) | 0)); };
+  // copy boid i of current arrays into slot d of the next arrays
+  S.prototype.move = function (i, d) {
+    this.npos[2*d] = this.pos[2*i]; this.npos[2*d+1] = this.pos[2*i+1]; this.nvel[2*d] = this.vel[2*i]; this.nvel[2*d+1] = this.vel[2*i+1];
+    this.nwan[2*d] = this.wan[2*i]; this.nwan[2*d+1] = this.wan[2*i+1]; this.nrad[d] = this.rad[i];
+  };
+  // Accumulate neighbours within r of (px,py) into this.q = [cnt, svx, svy, spx, spy, ssx, ssy].
+  S.prototype.accum = function (j, px, py, r2) {
+    const pos = this.pos, qx = pos[2*j], qy = pos[2*j+1], dx = px - qx, dy = py - qy, dd = dx * dx + dy * dy;
+    if (dd <= r2) {
+      const q = this.q, dl = dd === 0 ? 0.01 : Math.sqrt(dd);
+      q[0]++; q[1] += this.vel[2*j]; q[2] += this.vel[2*j+1]; q[3] += qx; q[4] += qy; q[5] += dx / dl; q[6] += dy / dl;
+    }
+  };
+  S.prototype.query = function (px, py, r) {
+    const cs = this.cellStart, cols = this.cols, r2 = r * r;
+    const x0 = this.cx(px - r), x1 = this.cx(px + r), y0 = this.cy(py - r), y1 = this.cy(py + r);
+    for (let c = y0; c <= y1; c++) {
+      const b = cs[c * cols + x1 + 1];
+      for (let j = cs[c * cols + x0]; j < b; j++) this.accum(j, px, py, r2);
+    }
+  };
+  S.prototype.step = function () {
+    this.build();
+    const n = this.n, pos = this.pos, vel = this.vel, q = this.q || (this.q = new Float64Array(7));
     const wan = this.wan, rad = this.rad, npos = this.npos, nvel = this.nvel, nwan = this.nwan, nrad = this.nrad;
     const W = this.w, H = this.h, desired = this.desired, ali = Math.max(this.ali, 0.4), coh = this.coh, sep = this.sep;
     let ax = 0, ay = 0;
@@ -610,19 +633,10 @@ var JSGrid = (function () {
       ax += tx; ay += ty;
     }
     for (let i = 0; i < n; i++) {
-      let px = pos[2*i], py = pos[2*i+1]; const vx = vel[2*i], vy = vel[2*i+1], r = rad[i], r2 = r * r;
-      let cnt = 0, svx = 0, svy = 0, spx = 0, spy = 0, ssx = 0, ssy = 0;
-      const x0 = cx(px - r), x1 = cx(px + r), y0 = cy(py - r), y1 = cy(py + r);
-      for (let c = y0; c <= y1; c++) {
-        const b = cs[c * cols + x1 + 1];
-        for (let j = cs[c * cols + x0]; j < b; j++) {
-          const qx = pos[2*j], qy = pos[2*j+1], dx = px - qx, dy = py - qy, dd = dx * dx + dy * dy;
-          if (dd <= r2) {
-            cnt++; svx += vel[2*j]; svy += vel[2*j+1]; spx += qx; spy += qy;
-            const dl = dd === 0 ? 0.01 : Math.sqrt(dd); ssx += dx / dl; ssy += dy / dl;
-          }
-        }
-      }
+      let px = pos[2*i], py = pos[2*i+1]; const vx = vel[2*i], vy = vel[2*i+1], r = rad[i];
+      q.fill(0);
+      this.query(px, py, r);
+      const cnt = q[0], svx = q[1], svy = q[2], spx = q[3], spy = q[4], ssx = q[5], ssy = q[6];
       const nr = cnt >= desired && r > 3 ? r - 2 : r + 1;
       ax = 0; ay = 0;
       if (cnt > 0) {
@@ -646,9 +660,280 @@ var JSGrid = (function () {
     this.swap();
   };
   S.prototype.export = function (p, v, r) { p.set(this.pos.subarray(0, 2 * this.n)); v.set(this.vel.subarray(0, 2 * this.n)); r.set(this.rad.subarray(0, this.n)); };
+  S.SLACK = SLACK;
   return S;
 })();
 if (typeof module !== 'undefined') module.exports = JSGrid;
+
+</script>
+<script>
+// Optimized version of the original quadtree (../js/quadTree.js), same boid rules as jsgrid.js.
+// What changed vs. the original:
+//  - Flat typed arrays for nodes (no `new quadTree`/`new Rect` per node, no GC pressure).
+//  - Built top-down by partitioning an index array in place (like quicksort into 4 buckets):
+//    O(n log n), each point moved once per level. The original re-inserted points one by one
+//    and its `for (i < points.length) insert(points.pop())` only moved half of them.
+//  - Points live only in leaves, and every node knows its contiguous index range [lo, hi).
+//    A node fully inside the query circle is scanned linearly without descending.
+//  - Boid arrays are reordered in tree order (same trick as the grid) -> cache friendly.
+//  - Exact circle/box test (clamp), iterative query with an explicit stack.
+//  - Root covers the wrap margin too (the original missed boids outside [0,w]x[0,h]).
+var JSQuad = (function () {
+  const G = typeof JSGrid !== 'undefined' ? JSGrid : require('./jsgrid.js');
+  const MAX_DEPTH = 16;
+  function Q(n, w, h) { this.cap = 16; G.call(this, n, w, h); }
+  Q.prototype = Object.create(G.prototype);
+  Q.prototype.constructor = Q;
+
+  Q.prototype.ensure = function (n) {
+    if (this.idx && this.idx.length >= n) return;
+    const m = Math.max(n, 1024);
+    this.idx = new Uint32Array(m); this.tmp = new Uint32Array(m);
+    const maxNodes = 4 * Math.ceil(m / 1) + 1; // safe upper bound
+    this.box = new Float32Array(4 * maxNodes);  // x0, y0, x1, y1
+    this.child = new Int32Array(maxNodes);      // first of 4 children, -1 = leaf
+    this.lo = new Uint32Array(maxNodes); this.hi = new Uint32Array(maxNodes);
+    this.stack = new Int32Array(4 * MAX_DEPTH + 8);
+  };
+
+  Q.prototype.build = function () {
+    const n = this.n, S = G.SLACK;
+    this.ensure(n);
+    const idx = this.idx;
+    for (let i = 0; i < n; i++) idx[i] = i;
+    this.nodes = 1;
+    this.split(0, -S, -S, this.w + S, this.h + S, 0, n, 0);
+    for (let k = 0; k < n; k++) this.move(idx[k], k);  // reorder boids in tree order
+    this.swap();
+  };
+
+  Q.prototype.split = function (node, x0, y0, x1, y1, lo, hi, depth) {
+    const box = this.box;
+    box[4*node] = x0; box[4*node+1] = y0; box[4*node+2] = x1; box[4*node+3] = y1;
+    this.lo[node] = lo; this.hi[node] = hi;
+    if (hi - lo <= this.cap || depth >= MAX_DEPTH) { this.child[node] = -1; return; }
+    const mx = (x0 + x1) / 2, my = (y0 + y1) / 2, idx = this.idx, tmp = this.tmp, pos = this.pos;
+    // counting pass + scatter into 4 buckets: q = (x>=mx) + 2*(y>=my)
+    let c0 = 0, c1 = 0, c2 = 0;
+    for (let k = lo; k < hi; k++) {
+      const i = idx[k], q = (pos[2*i] >= mx ? 1 : 0) + (pos[2*i+1] >= my ? 2 : 0);
+      if (q === 0) c0++; else if (q === 1) c1++; else if (q === 2) c2++;
+    }
+    let o0 = lo, o1 = lo + c0, o2 = o1 + c1, o3 = o2 + c2;
+    const b1 = o1, b2 = o2, b3 = o3;
+    for (let k = lo; k < hi; k++) {
+      const i = idx[k], q = (pos[2*i] >= mx ? 1 : 0) + (pos[2*i+1] >= my ? 2 : 0);
+      if (q === 0) tmp[o0++] = i; else if (q === 1) tmp[o1++] = i; else if (q === 2) tmp[o2++] = i; else tmp[o3++] = i;
+    }
+    idx.set(tmp.subarray(lo, hi), lo);
+    const c = this.nodes; this.nodes += 4; this.child[node] = c;
+    this.split(c,     x0, y0, mx, my, lo, b1, depth + 1);
+    this.split(c + 1, mx, y0, x1, my, b1, b2, depth + 1);
+    this.split(c + 2, x0, my, mx, y1, b2, b3, depth + 1);
+    this.split(c + 3, mx, my, x1, y1, b3, hi, depth + 1);
+  };
+
+  Q.prototype.query = function (px, py, r) {
+    const box = this.box, child = this.child, lo = this.lo, hi = this.hi, st = this.stack, r2 = r * r;
+    let sp = 0; st[sp++] = 0;
+    while (sp > 0) {
+      const nd = st[--sp], b = 4 * nd;
+      const x0 = box[b], y0 = box[b+1], x1 = box[b+2], y1 = box[b+3];
+      // closest point of the box to the circle center
+      const dx = px < x0 ? x0 - px : px > x1 ? px - x1 : 0, dy = py < y0 ? y0 - py : py > y1 ? py - y1 : 0;
+      if (dx * dx + dy * dy > r2 || lo[nd] === hi[nd]) continue;
+      const c = child[nd];
+      if (c < 0) { for (let j = lo[nd]; j < hi[nd]; j++) this.accum(j, px, py, r2); continue; }
+      st[sp++] = c; st[sp++] = c + 1; st[sp++] = c + 2; st[sp++] = c + 3;
+    }
+  };
+  return Q;
+})();
+if (typeof module !== 'undefined') module.exports = JSQuad;
+
+</script>
+<script>
+// Boids fully on the GPU (WebGPU compute). Same rules as src/lib.rs, same uniform grid,
+// built every frame with 4 dispatches in one compute pass:
+//   count   : cell of each boid, atomicAdd(counts[cell])
+//   scan    : exclusive prefix sum of counts -> start[] (single workgroup of 256)
+//   scatter : copy boids A -> B sorted by cell (atomicAdd on a cursor)
+//   simulate: one thread per boid reads neighbours from B, writes the new state into A
+// State never leaves the GPU: the renderer draws straight from buffer A.
+var GPUSim = (function () {
+  const SLACK = 50, CELL = 20, WG = 64;
+  const WGSL = /* wgsl */`
+struct P { w: f32, h: f32, sep: f32, ali: f32, coh: f32, desired: f32,
+           n: u32, cols: u32, rows: u32, frame: u32, p0: u32, p1: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> a0: array<vec4f>; // pos.xy, vel.xy
+@group(0) @binding(2) var<storage, read_write> a1: array<vec4f>; // wander.xy, radius, -
+@group(0) @binding(3) var<storage, read_write> b0: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> b1: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> cellOf: array<u32>;
+@group(0) @binding(6) var<storage, read_write> counts: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> start: array<u32>;
+
+const SLACK = ${SLACK}.0; const CELL = ${CELL}.0;
+const MAX_FORCE = 0.3125; const MAX_SPEED = 8.0; const MIN_SPEED = 4.0;
+
+fn cx(x: f32) -> u32 { return u32(clamp((x + SLACK) / CELL, 0.0, f32(p.cols - 1u))); }
+fn cy(y: f32) -> u32 { return u32(clamp((y + SLACK) / CELL, 0.0, f32(p.rows - 1u))); }
+
+@compute @workgroup_size(${WG}) fn count(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x; if (i >= p.n) { return; }
+  let q = a0[i].xy;
+  let c = cy(q.y) * p.cols + cx(q.x);
+  cellOf[i] = c;
+  atomicAdd(&counts[c], 1u);
+}
+
+var<workgroup> part: array<u32, 256>;
+@compute @workgroup_size(256) fn scan(@builtin(local_invocation_index) t: u32) {
+  let C = p.cols * p.rows;
+  let chunk = (C + 255u) / 256u;
+  let c0 = min(t * chunk, C); let c1 = min(c0 + chunk, C);
+  var sum = 0u;
+  for (var c = c0; c < c1; c++) { sum += atomicLoad(&counts[c]); }
+  part[t] = sum;
+  workgroupBarrier();
+  for (var off = 1u; off < 256u; off <<= 1u) {           // Hillis-Steele inclusive scan
+    var v = 0u; if (t >= off) { v = part[t - off]; }
+    workgroupBarrier(); part[t] += v; workgroupBarrier();
+  }
+  var run = part[t] - sum;                                // exclusive prefix of this chunk
+  for (var c = c0; c < c1; c++) {
+    let k = atomicLoad(&counts[c]);
+    start[c] = run; atomicStore(&counts[c], run);         // counts becomes the scatter cursor
+    run += k;
+  }
+  if (t == 255u) { start[C] = part[255]; }
+}
+
+@compute @workgroup_size(${WG}) fn scatter(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x; if (i >= p.n) { return; }
+  let d = atomicAdd(&counts[cellOf[i]], 1u);
+  b0[d] = a0[i]; b1[d] = a1[i];
+}
+
+fn hash(x: u32) -> u32 { var v = x * 747796405u + 2891336453u; let w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u; return (w >> 22u) ^ w; }
+fn rnd(s: ptr<function, u32>) -> f32 { *s = hash(*s); return f32(*s >> 8u) / 16777216.0; }
+fn setMag(v: vec2f, k: f32) -> vec2f { let l = length(v); if (l == 0.0) { return v; } return v * (k / l); }
+fn limit(v: vec2f, m: f32) -> vec2f { let l = length(v); if (l > m) { return v * (m / l); } return v; }
+fn seek(t: vec2f, vel: vec2f, fac: f32) -> vec2f { return limit(setMag(t, MAX_SPEED) - vel, MAX_FORCE * fac); }
+
+@compute @workgroup_size(${WG}) fn simulate(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x; if (i >= p.n) { return; }
+  let s0 = b0[i]; let s1 = b1[i];
+  var pos = s0.xy; let vel = s0.zw; let r = s1.z; let r2 = r * r;
+  var cnt = 0u; var sv = vec2f(0.0); var sp = vec2f(0.0); var ss = vec2f(0.0);
+  let x0 = cx(pos.x - r); let x1 = cx(pos.x + r); let y0 = cy(pos.y - r); let y1 = cy(pos.y + r);
+  for (var row = y0; row <= y1; row++) {
+    let e = start[row * p.cols + x1 + 1u];
+    for (var j = start[row * p.cols + x0]; j < e; j++) {
+      let o = b0[j]; let d = pos - o.xy; let dd = dot(d, d);
+      if (dd <= r2) {
+        cnt++; sv += o.zw; sp += o.xy;
+        var dl = 0.01; if (dd > 0.0) { dl = sqrt(dd); }
+        ss += d / dl;
+      }
+    }
+  }
+  var nr = r + 1.0; if (f32(cnt) >= p.desired && r > 3.0) { nr = r - 2.0; }
+  var acc = vec2f(0.0);
+  if (cnt > 0u) {
+    let inv = 1.0 / f32(cnt);
+    acc += seek(sv * inv, vel, max(p.ali, 0.4));
+    let avg = sp * inv; let d = length(pos - avg);
+    var arrival = 1.0; if (d < nr) { arrival = 0.5 + (d / nr) * 1.1; }
+    acc += seek(avg - pos, vel, p.coh * arrival);
+    acc += seek(ss * inv, vel, p.sep);
+  }
+  if (pos.x > p.w + SLACK) { pos.x = -SLACK; } if (pos.x < -SLACK) { pos.x = p.w + SLACK; }
+  if (pos.y > p.h + SLACK) { pos.y = -SLACK; } if (pos.y < -SLACK) { pos.y = p.h + SLACK; }
+  acc += seek(vec2f(p.w, p.h) * 0.5 - pos, vel, 0.1);
+  var seed = i * 9781u + p.frame * 6271u;
+  let wv = limit(s1.xy + vec2f(rnd(&seed) - 0.5, rnd(&seed) - 0.5), MAX_SPEED);
+  acc += seek(vel - wv, vel, 0.2);
+  var nv = vel + acc;
+  if (length(nv) <= MIN_SPEED) { nv = setMag(nv, MIN_SPEED); }
+  a0[i] = vec4f(pos + nv, nv);
+  a1[i] = vec4f(wv, nr, 0.0);
+}`;
+
+  function S(device, n, w, h) {
+    this.device = device; this.n = 0; this.frame = 0;
+    this.params = new ArrayBuffer(48); this.pf = new Float32Array(this.params); this.pu = new Uint32Array(this.params);
+    this.sep = 1; this.ali = 1; this.coh = 1; this.desired = 10;
+    this.ubuf = device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const module = device.createShaderModule({ code: WGSL });
+    const st = { type: 'storage' };
+    this.bgl = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      ...[1, 2, 3, 4, 5, 6, 7].map(b => ({ binding: b, visibility: GPUShaderStage.COMPUTE, buffer: st })),
+    ] });
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [this.bgl] });
+    const mk = e => device.createComputePipeline({ layout, compute: { module, entryPoint: e } });
+    this.pipes = { count: mk('count'), scan: mk('scan'), scatter: mk('scatter'), simulate: mk('simulate') };
+    this.resize(w, h);
+    this.setCount(n);
+  }
+  S.prototype.buf = function (bytes, usage) {
+    return this.device.createBuffer({ size: Math.max(16, bytes), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | (usage || 0) });
+  };
+  S.prototype.resize = function (w, h) {
+    this.w = w; this.h = h;
+    this.cols = Math.ceil((w + 2 * SLACK) / CELL) + 1; this.rows = Math.ceil((h + 2 * SLACK) / CELL) + 1;
+    const C = this.cols * this.rows;
+    if (this.counts) { this.counts.destroy(); this.start.destroy(); }
+    this.counts = this.buf(4 * C); this.start = this.buf(4 * (C + 1));
+    this.bind = null;
+  };
+  // (Re)creates the boid buffers. Existing boids are kept by a GPU-side copy.
+  S.prototype.setCount = function (n) {
+    const old = this.n, d = this.device, V = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC;
+    const a0 = this.buf(16 * n, V), a1 = this.buf(16 * n, V), b0 = this.buf(16 * n), b1 = this.buf(16 * n), cellOf = this.buf(4 * n);
+    const keep = Math.min(old, n);
+    if (keep) {
+      const e = d.createCommandEncoder();
+      e.copyBufferToBuffer(this.a0, 0, a0, 0, 16 * keep); e.copyBufferToBuffer(this.a1, 0, a1, 0, 16 * keep);
+      d.queue.submit([e.finish()]);
+    }
+    if (n > keep) {
+      const k = n - keep, s0 = new Float32Array(4 * k), s1 = new Float32Array(4 * k);
+      for (let i = 0; i < k; i++) {
+        s0.set([Math.random() * this.w, Math.random() * this.h, Math.random() * 20 - 10, Math.random() * 20 - 10], 4 * i);
+        s1.set([Math.random() * 20 - 10, Math.random() * 20 - 10, 20, 0], 4 * i);
+      }
+      d.queue.writeBuffer(a0, 16 * keep, s0); d.queue.writeBuffer(a1, 16 * keep, s1);
+    }
+    for (const b of ['a0', 'a1', 'b0', 'b1', 'cellOf']) if (this[b]) this[b].destroy();
+    Object.assign(this, { a0, a1, b0, b1, cellOf, n });
+    this.bind = null;
+  };
+  S.prototype.setParams = function (sep, ali, coh, desired) { Object.assign(this, { sep, ali, coh, desired }); };
+  S.prototype.step = function () {
+    const d = this.device, n = this.n;
+    if (!n) return;
+    if (!this.bind) this.bind = d.createBindGroup({ layout: this.bgl, entries:
+      [this.ubuf, this.a0, this.a1, this.b0, this.b1, this.cellOf, this.counts, this.start].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    this.pf.set([this.w, this.h, this.sep, this.ali, this.coh, this.desired]);
+    this.pu.set([n, this.cols, this.rows, this.frame++], 6);
+    d.queue.writeBuffer(this.ubuf, 0, this.params);
+    const e = d.createCommandEncoder();
+    e.clearBuffer(this.counts);
+    const pass = e.beginComputePass();
+    pass.setBindGroup(0, this.bind);
+    const groups = Math.ceil(n / WG);
+    pass.setPipeline(this.pipes.count); pass.dispatchWorkgroups(groups);
+    pass.setPipeline(this.pipes.scan); pass.dispatchWorkgroups(1);
+    pass.setPipeline(this.pipes.scatter); pass.dispatchWorkgroups(groups);
+    pass.setPipeline(this.pipes.simulate); pass.dispatchWorkgroups(groups);
+    pass.end();
+    d.queue.submit([e.finish()]);
+  };
+  return S;
+})();
 
 </script>
 <script>
@@ -696,14 +981,26 @@ window.BOIDS_WASM_B64 = "AGFzbQEAAAABdhFgAn9/AGADf39/AX9gAn9/AX9gBH9/f38AYAV/f39
       return [this.p.subarray(0, 2 * n), this.v.subarray(0, 2 * n), this.r.subarray(0, n)];
     }
   }
+  let gpuDevice = null;
+  class GPUWrap {
+    constructor(n) { this.sim = new GPUSim(gpuDevice, n, W, H); this.gpu = true; }
+    get n() { return this.sim.n; }
+    step() { this.sim.step(); }
+    resize(w, h) { this.sim.resize(w, h); }
+    setCount(n) { this.sim.setCount(n); }
+    setParams(a, b, c, d) { this.sim.setParams(a, b, c, d); }
+    dispose() { for (const k of ['a0', 'a1', 'b0', 'b1', 'cellOf', 'counts', 'start', 'ubuf']) this.sim[k].destroy(); }
+  }
   const makeEngine = (kind, n) =>
-    kind === 'wasm' ? new WasmSim(n) : new JSWrap(kind === 'jsgrid' ? JSGrid : JSRef, n);
+    kind === 'wasm' ? new WasmSim(n) : kind === 'gpu' ? new GPUWrap(n)
+      : new JSWrap({ jsgrid: JSGrid, jsquad: JSQuad, jsorig: JSRef }[kind], n);
+  const swapEngine = (k, n) => { if (sim && sim.dispose) sim.dispose(); kind = k; sim = makeEngine(k, n); applyParams(); };
 
   // ---------- Renderer: WebGPU, Canvas2D fallback ----------
-  let draw, resizeRenderer;
+  let draw, drawGPU, resizeRenderer, kind, sim;
   const adapter = navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null);
   if (adapter) {
-    const device = await adapter.requestDevice();
+    const device = gpuDevice = await adapter.requestDevice();
     device.addEventListener('uncapturederror', e => console.error('WebGPU:', e.error.message));
     const ctx = canvas.getContext('webgpu');
     const format = navigator.gpu.getPreferredCanvasFormat();
@@ -725,8 +1022,10 @@ window.BOIDS_WASM_B64 = "AGFzbQEAAAABdhFgAn9/AGADf39/AX9gAn9/AX9gBH9/f38AYAV/f39
         return o;
       }
       @fragment fn fs(i: O) -> @location(0) vec4f { return vec4f(i.c, 1.0); }` });
+    const ubgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } }] });
+    const rlayout = device.createPipelineLayout({ bindGroupLayouts: [ubgl] });
     const pipeline = device.createRenderPipeline({
-      layout: 'auto',
+      layout: rlayout,
       vertex: { module, entryPoint: 'vs', buffers: [
         { arrayStride: 8, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
         { arrayStride: 8, stepMode: 'instance', attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x2' }] },
@@ -735,22 +1034,34 @@ window.BOIDS_WASM_B64 = "AGFzbQEAAAABdhFgAn9/AGADf39/AX9gAn9/AX9gBH9/f38AYAV/f39
       fragment: { module, entryPoint: 'fs', targets: [{ format }] },
       primitive: { topology: 'triangle-list' },
     });
+    // Variant for the GPU engine: reads the compute buffers directly (vec4 pos.xy vel.xy | vec4 wander.xy radius -).
+    const pipelineGPU = device.createRenderPipeline({
+      layout: rlayout,
+      vertex: { module, entryPoint: 'vs', buffers: [
+        { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }, { shaderLocation: 1, offset: 8, format: 'float32x2' }] },
+        { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 2, offset: 8, format: 'float32' }] },
+      ] },
+      fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+    });
     const ubuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const bind = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+    const bind = device.createBindGroup({ layout: ubgl, entries: [{ binding: 0, resource: { buffer: ubuf } }] });
     let cap = 0, bp, bv, br;
     const mk = bytes => device.createBuffer({ size: bytes, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     resizeRenderer = () => { canvas.width = W * devicePixelRatio; canvas.height = H * devicePixelRatio; };
-    draw = (p, v, r, n) => {
-      if (n > cap) { cap = Math.max(n, cap * 2, 1024); [bp, bv, br].forEach(b => b && b.destroy()); bp = mk(cap * 8); bv = mk(cap * 8); br = mk(cap * 4); }
+    const render = (n, setup) => {
       device.queue.writeBuffer(ubuf, 0, new Float32Array([W, H, n > 20000 ? 3 : 5, 0]));
-      if (n) { device.queue.writeBuffer(bp, 0, p); device.queue.writeBuffer(bv, 0, v); device.queue.writeBuffer(br, 0, r); }
       const enc = device.createCommandEncoder();
       const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.04, g: 0.04, b: 0.06, a: 1 } }] });
-      pass.setPipeline(pipeline); pass.setBindGroup(0, bind);
-      pass.setVertexBuffer(0, bp); pass.setVertexBuffer(1, bv); pass.setVertexBuffer(2, br);
-      pass.draw(3, n);
+      if (n) { setup(pass); pass.setBindGroup(0, bind); pass.draw(3, n); }
       pass.end();
       device.queue.submit([enc.finish()]);
+    };
+    drawGPU = s => render(s.n, pass => { pass.setPipeline(pipelineGPU); pass.setVertexBuffer(0, s.sim.a0); pass.setVertexBuffer(1, s.sim.a1); });
+    draw = (p, v, r, n) => {
+      if (n > cap) { cap = Math.max(n, cap * 2, 1024); [bp, bv, br].forEach(b => b && b.destroy()); bp = mk(cap * 8); bv = mk(cap * 8); br = mk(cap * 4); }
+      if (n) { device.queue.writeBuffer(bp, 0, p); device.queue.writeBuffer(bv, 0, v); device.queue.writeBuffer(br, 0, r); }
+      render(n, pass => { pass.setPipeline(pipeline); pass.setVertexBuffer(0, bp); pass.setVertexBuffer(1, bv); pass.setVertexBuffer(2, br); });
     };
     $('note').textContent = 'Render: WebGPU (instanced, 1 draw call).';
   } else {
@@ -765,11 +1076,12 @@ window.BOIDS_WASM_B64 = "AGFzbQEAAAABdhFgAn9/AGADf39/AX9gAn9/AX9gBH9/f38AYAV/f39
   resizeRenderer();
 
   // ---------- App state ----------
-  let kind = 'wasm', sim = makeEngine(kind, 10000);
+  if (!gpuDevice) document.querySelector('option[value=gpu]').remove();
   const applyParams = () => sim.setParams($('sep').value / 50, $('ali').value / 50, $('coh').value / 50, +$('vis').value);
-  applyParams();
+  swapEngine(gpuDevice ? 'gpu' : 'wasm', gpuDevice ? 50000 : 10000);
+  $('engine').value = kind;
   ['sep', 'ali', 'coh', 'vis'].forEach(id => $(id).addEventListener('input', applyParams));
-  $('engine').onchange = e => { const n = sim.n; kind = e.target.value; sim = makeEngine(kind, n); applyParams(); };
+  $('engine').onchange = e => swapEngine(e.target.value, sim.n);
   document.querySelectorAll('[data-n]').forEach(b => b.onclick = () => {
     const k = +b.dataset.n, n = sim.n;
     sim.setCount(Math.max(0, Math.round(Math.abs(k) < 10 ? n * k : n + k))); applyParams();
@@ -779,13 +1091,15 @@ window.BOIDS_WASM_B64 = "AGFzbQEAAAABdhFgAn9/AGADf39/AX9gAn9/AX9gBH9/f38AYAV/f39
   // ---------- Loop + stats ----------
   let last = performance.now(), acc = { sim: 0, up: 0, dt: 0, k: 0 }, shown = { sim: 0, up: 0, dt: 0 };
   let onFrame = null; // bench hook
+  let paused = false;
   function frame(now) {
+    if (paused) { requestAnimationFrame(frame); return; }
     const dt = now - last; last = now;
     const t0 = performance.now();
     sim.step();
     const t1 = performance.now();
-    const [p, v, r] = sim.views();
-    draw(p, v, r, sim.n);
+    if (sim.gpu) drawGPU(sim);
+    else { const [p, v, r] = sim.views(); draw(p, v, r, sim.n); }
     const t2 = performance.now();
     acc.sim += t1 - t0; acc.up += t2 - t1; acc.dt += dt; acc.k++;
     if (acc.k === 30) {
@@ -829,13 +1143,45 @@ window.BOIDS_WASM_B64 = "AGFzbQEAAAABdhFgAn9/AGADf39/AX9gAn9/AX9gBH9/f38AYAV/f39
   }
   $('benchBtn').onclick = async () => { results[kind] = await benchOnce(); showResults(); };
   $('benchAll').onclick = async () => {
-    for (const k of ['jsorig', 'jsgrid', 'wasm']) {
-      $('engine').value = k; kind = k; sim = makeEngine(k, 1000); applyParams();
+    for (const k of engines()) {
+      $('engine').value = k; swapEngine(k, 1000);
       results[k] = await benchOnce();
     }
     showResults();
   };
-  window.__bench = { results, benchOnce, get sim() { return sim; } };
+  const engines = () => [...$('engine').options].map(o => o.value).reverse();
+
+  // ---------- Sim-only bench: largest N whose step fits 16.6 ms (no rendering, works in a background tab) ----------
+  // CPU engines: wall time of step(). GPU engine: 10 steps, then wait for the GPU to finish (onSubmittedWorkDone).
+  async function stepMs(s) {
+    const gpu = s.gpu, t = [];
+    for (let i = 0; i < 15; i++) s.step();
+    if (gpu) await gpuDevice.queue.onSubmittedWorkDone(); else await new Promise(r => setTimeout(r));
+    for (let k = 0; k < 5; k++) {
+      const a = performance.now();
+      if (gpu) { for (let i = 0; i < 10; i++) s.step(); await gpuDevice.queue.onSubmittedWorkDone(); t.push((performance.now() - a) / 10); }
+      else { for (let i = 0; i < 4; i++) s.step(); t.push((performance.now() - a) / 4); }
+    }
+    t.sort((a, b) => a - b);
+    return t[2];
+  }
+  async function maxN(k, budget) {
+    let lo = 500, hi = 500;
+    const fits = async n => { swapEngine(k, n); const ms = await stepMs(sim); $('bench').textContent = `${k}: N=${n} -> ${ms.toFixed(2)} ms`; return ms <= budget; };
+    while (await fits(hi)) { lo = hi; hi *= 2; if (hi > 4e6) break; }
+    while (hi - lo > lo * 0.05) { const m = Math.round((lo + hi) / 2); if (await fits(m)) lo = m; else hi = m; }
+    return lo;
+  }
+  const simResults = {};
+  $('benchSim').onclick = async () => {
+    paused = true;
+    for (const k of engines()) simResults[k] = await maxN(k, 16.6);
+    paused = false;
+    $('engine').value = kind;
+    $('bench').textContent = `Máx. boids com sim <= 16,6 ms (${W}x${H}):\n` +
+      Object.entries(simResults).map(([k, v]) => `${k.padEnd(7)} ${v.toLocaleString('pt-BR')}`).join('\n');
+  };
+  window.__bench = { results, simResults, benchOnce, get sim() { return sim; } };
 })();
 
 </script>
