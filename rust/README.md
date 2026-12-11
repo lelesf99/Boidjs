@@ -53,5 +53,8 @@ See `bench/results-node.txt` (Node 22, 4 vCPU container, 1920x1080, median ms pe
 | 50 000 | 265 | 30.6 | 12.2 |
 | **max N with sim ≤ 16.6 ms** | **6 000** | **29 000** | **66 000** |
 
+Same sim-only test inside Chrome 156 on the author's Windows machine (16 threads; browser pane in background, so
+absolute numbers are pessimistic): max N at 16.6 ms = **2 750 / 14 500 / 27 000**, 50k boids = 676 / 65 / 31 ms.
+
 Roughly: the algorithm/data layout gives ~5x, Rust/Wasm another ~2.3x. Use the "Bench todos" button in the demo
 for numbers on your own machine with rendering included.
